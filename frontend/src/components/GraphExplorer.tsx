@@ -38,12 +38,15 @@ export default function GraphExplorer({ caseId }: { caseId?: string }) {
     fetchGraphData(caseId).then((data: GraphData) => {
       // Map node colors to bright harmonious palette suitable for clean light canvas
       const lightNodeColors: Record<string, string> = {
+        Case: "#6366f1",
         Suspect: "#f43f5e",
         Victim: "#f59e0b",
-        Account: "#6366f1",
+        Account: "#8b5cf6",
         Location: "#10b981",
         "IP Address": "#06b6d4",
         Evidence: "#ec4899",
+        DetectedObject: "#f97316",
+        TextSnippet: "#64748b",
       };
 
       setGraphData({
@@ -157,12 +160,13 @@ export default function GraphExplorer({ caseId }: { caseId?: string }) {
   );
 
   const typeColors: Record<string, string> = {
+    Case: "#6366f1",
+    Evidence: "#ec4899",
+    DetectedObject: "#f97316",
+    TextSnippet: "#64748b",
     Suspect: "#f43f5e",
     Victim: "#f59e0b",
-    Account: "#6366f1",
     Location: "#10b981",
-    "IP Address": "#06b6d4",
-    Evidence: "#ec4899",
   };
 
   return (

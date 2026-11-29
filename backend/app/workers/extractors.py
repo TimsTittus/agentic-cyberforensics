@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -168,6 +169,18 @@ class VisionExtractor:
             self._ocr_reader = easyocr.Reader(["en"], gpu=False)
         return self._ocr_reader
 
+    _MAX_DIM = 1280
+
+    def _downscale(self, pil_image):
+        """Shrink image so the longest side is at most _MAX_DIM pixels."""
+        w, h = pil_image.size
+        if max(w, h) <= self._MAX_DIM:
+            return pil_image
+        scale = self._MAX_DIM / max(w, h)
+        new_w, new_h = int(w * scale), int(h * scale)
+        from PIL import Image as _Img
+        return pil_image.resize((new_w, new_h), _Img.LANCZOS)
+
     def extract(self, image_path: str) -> Dict[str, Any]:
         """Detect objects and perform OCR on an image file."""
         if not os.path.exists(image_path):
@@ -176,48 +189,55 @@ class VisionExtractor:
         objects: List[Dict[str, Any]] = []
         text_array: List[str] = []
 
-        # Decode the image once via PIL so YOLO/EasyOCR do not reject the
-        # file over its on-disk extension (uploads are stored as `{sha256}.bin`).
         pil_image = None
         np_image = None
         try:
             from PIL import Image
             import numpy as np
             pil_image = Image.open(image_path).convert("RGB")
+            pil_image = self._downscale(pil_image)
             np_image = np.array(pil_image)
         except Exception as e:
             logger.error("Failed to decode image %s via PIL: %s", image_path, e)
 
-        # 1. YOLOv8 Object Detection
-        if pil_image is not None:
+        if pil_image is None:
+            return {"objects": [], "text_array": [], "text_content": ""}
+
+        def _run_yolo():
+            det: List[Dict[str, Any]] = []
             try:
                 results = self.yolo_model(pil_image, verbose=False)
                 for r in results:
-                    boxes = r.boxes
-                    for box in boxes:
+                    for box in r.boxes:
                         xyxy = box.xyxy[0].tolist()
                         cls_id = int(box.cls[0].item())
                         conf = float(box.conf[0].item())
-                        class_name = r.names.get(cls_id, str(cls_id))
-
-                        objects.append({
-                            "label": class_name,
+                        det.append({
+                            "label": r.names.get(cls_id, str(cls_id)),
                             "confidence": round(conf, 4),
                             "box": [round(c, 2) for c in xyxy],
                         })
             except Exception as e:
-                logger.error("YOLO object detection failed on %s: %s", image_path, e)
+                logger.error("YOLO detection failed on %s: %s", image_path, e)
+            return det
 
-        # 2. EasyOCR Text Extraction (feed the decoded numpy array, not a path)
-        ocr_source = np_image if np_image is not None else image_path
-        try:
-            ocr_results = self.ocr_reader.readtext(ocr_source)
-            for bbox, text, prob in ocr_results:
-                clean_text = str(text).strip()
-                if clean_text:
-                    text_array.append(clean_text)
-        except Exception as e:
-            logger.error("EasyOCR extraction failed on %s: %s", image_path, e)
+        def _run_ocr():
+            texts: List[str] = []
+            try:
+                ocr_source = np_image if np_image is not None else image_path
+                for _bbox, text, _prob in self.ocr_reader.readtext(ocr_source):
+                    clean = str(text).strip()
+                    if clean:
+                        texts.append(clean)
+            except Exception as e:
+                logger.error("EasyOCR failed on %s: %s", image_path, e)
+            return texts
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_yolo = pool.submit(_run_yolo)
+            fut_ocr = pool.submit(_run_ocr)
+            objects = fut_yolo.result()
+            text_array = fut_ocr.result()
 
         return {
             "objects": objects,
@@ -315,22 +335,23 @@ def process_file(file_path: str, file_type: Optional[str] = None) -> Dict[str, A
     # file_type (the real MIME from the HTTP upload) above a filename guess.
     mime = (file_type or guessed_mime or "").lower()
 
-    # Extract metadata first for all files
-    metadata = _metadata_extractor.extract(file_path, file_type=file_type)
-
     text_content = ""
     objects: List[Dict[str, Any]] = []
 
-    # Route based on file type or extension
     if ext in IMAGE_EXTENSIONS or mime.startswith("image/"):
         logger.info("Processing image evidence: %s", file_path)
         vision_ext = get_vision_extractor()
-        vision_res = vision_ext.extract(file_path)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_meta = pool.submit(_metadata_extractor.extract, file_path, file_type)
+            fut_vision = pool.submit(vision_ext.extract, file_path)
+            metadata = fut_meta.result()
+            vision_res = fut_vision.result()
         text_content = vision_res.get("text_content", "")
         objects = vision_res.get("objects", [])
 
     elif ext in AUDIO_VIDEO_EXTENSIONS or mime.startswith("audio/") or mime.startswith("video/"):
         logger.info("Processing audio/video evidence: %s", file_path)
+        metadata = _metadata_extractor.extract(file_path, file_type=file_type)
         audio_ext = get_audio_extractor()
         audio_res = audio_ext.extract(file_path)
         text_content = audio_res.get("text_content", "")
@@ -338,10 +359,10 @@ def process_file(file_path: str, file_type: Optional[str] = None) -> Dict[str, A
 
     else:
         logger.info("Processing generic/document evidence: %s", file_path)
-        # Attempt to read text directly if file is UTF-8 text
+        metadata = _metadata_extractor.extract(file_path, file_type=file_type)
         try:
             with open(file_path, "r", encoding="utf-8") as f:
-                text_content = f.read(100000)  # Read up to first 100 KB
+                text_content = f.read(100000)
         except Exception:
             text_content = ""
 

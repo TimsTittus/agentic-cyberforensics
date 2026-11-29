@@ -46,6 +46,13 @@ celery_app.conf.update(
     task_routes={
         "route_evidence": {"queue": "evidence"},
     },
+
+    # Low-latency task delivery: grab one task at a time so the next
+    # task starts as soon as the current one finishes, and ack late so
+    # a killed worker doesn't lose a task.
+    worker_prefetch_multiplier=1,
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
 )
 
 celery_app.autodiscover_tasks(["app.workers"])

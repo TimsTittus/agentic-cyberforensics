@@ -61,7 +61,7 @@ async def get_intelligence_graph(
         MATCH (n)
         OPTIONAL MATCH (n)-[r]->(m)
         RETURN n, r, m
-        LIMIT 200
+        LIMIT 500
         """
         params = {}
 

@@ -11,10 +11,13 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
+
+from celery.signals import worker_process_init
 
 from app.core.celery_app import celery_app
 from app.core.execution_log import emit_sync
@@ -24,6 +27,32 @@ logger = logging.getLogger(__name__)
 
 QDRANT_COLLECTION = "investigation_evidence"
 EMBEDDING_DIM = 384
+
+
+@worker_process_init.connect
+def _prewarm_models(**kwargs):
+    """Load heavy ML models once at worker startup instead of on first task."""
+    logger.info("Pre-warming ML models at worker startup…")
+    try:
+        _get_embedding_model()
+        logger.info("SentenceTransformer ready.")
+    except Exception as exc:
+        logger.warning("SentenceTransformer pre-warm failed: %s", exc)
+    try:
+        from app.workers.extractors import get_vision_extractor
+        ve = get_vision_extractor()
+        _ = ve.yolo_model
+        logger.info("YOLO model ready.")
+    except Exception as exc:
+        logger.warning("YOLO pre-warm failed: %s", exc)
+    try:
+        from app.workers.extractors import get_vision_extractor
+        ve = get_vision_extractor()
+        _ = ve.ocr_reader
+        logger.info("EasyOCR reader ready.")
+    except Exception as exc:
+        logger.warning("EasyOCR pre-warm failed: %s", exc)
+    logger.info("Model pre-warm complete.")
 
 
 def _get_sync_dsn() -> str:
@@ -59,6 +88,8 @@ def _get_qdrant_endpoint() -> tuple[str, int]:
 
 
 _embedding_model = None
+_qdrant_client = None
+_qdrant_collection_ready = False
 
 
 def _get_embedding_model():
@@ -68,6 +99,38 @@ def _get_embedding_model():
         logger.info("Loading sentence-transformers all-MiniLM-L6-v2 model...")
         _embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
     return _embedding_model
+
+
+def _get_qdrant_client():
+    global _qdrant_client, _qdrant_collection_ready
+    if _qdrant_client is not None:
+        return _qdrant_client
+
+    host, port = _get_qdrant_endpoint()
+    try:
+        from qdrant_client import QdrantClient
+        _qdrant_client = QdrantClient(host=host, port=port, timeout=30)
+    except Exception as exc:
+        logger.warning("Qdrant connection failed at %s:%s — %s", host, port, exc)
+        return None
+
+    if not _qdrant_collection_ready:
+        try:
+            from qdrant_client.http.models import Distance, VectorParams
+            existing = {c.name for c in _qdrant_client.get_collections().collections}
+            if QDRANT_COLLECTION not in existing:
+                _qdrant_client.create_collection(
+                    collection_name=QDRANT_COLLECTION,
+                    vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE),
+                )
+                logger.info("Created Qdrant collection '%s'", QDRANT_COLLECTION)
+            _qdrant_collection_ready = True
+        except Exception as exc:
+            logger.warning("Failed to ensure Qdrant collection: %s", exc)
+            _qdrant_client = None
+            return None
+
+    return _qdrant_client
 
 
 def _chunk_text(text: str, max_chars: int = 400) -> List[str]:
@@ -105,35 +168,14 @@ def _index_to_qdrant(
     ocr_snippets: List[str],
 ) -> int:
     """Embed extracted text and upsert into Qdrant. Returns number of points written."""
-    host, port = _get_qdrant_endpoint()
-
     try:
-        from qdrant_client import QdrantClient
-        from qdrant_client.http.models import (
-            Distance,
-            PointStruct,
-            VectorParams,
-        )
+        from qdrant_client.http.models import PointStruct
     except Exception as exc:
         logger.warning("qdrant_client unavailable: %s", exc)
         return 0
 
-    try:
-        client = QdrantClient(host=host, port=port, timeout=30)
-    except Exception as exc:
-        logger.warning("Qdrant connection failed at %s:%s — %s", host, port, exc)
-        return 0
-
-    try:
-        existing = {c.name for c in client.get_collections().collections}
-        if QDRANT_COLLECTION not in existing:
-            client.create_collection(
-                collection_name=QDRANT_COLLECTION,
-                vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE),
-            )
-            logger.info("Created Qdrant collection '%s'", QDRANT_COLLECTION)
-    except Exception as exc:
-        logger.warning("Failed to ensure Qdrant collection: %s", exc)
+    client = _get_qdrant_client()
+    if client is None:
         return 0
 
     chunks: List[tuple[str, str]] = []
@@ -235,7 +277,7 @@ def _write_graph_entities(
             )
             entity_count += 1
 
-            # Detected objects (dedupe by label, use highest conf)
+            # Detected objects — batch with UNWIND
             objects = artifact.get("objects", []) or []
             best_by_label: Dict[str, float] = {}
             for obj in objects:
@@ -246,20 +288,21 @@ def _write_graph_entities(
                 if conf > best_by_label.get(label, 0.0):
                     best_by_label[label] = conf
 
-            for label, conf in best_by_label.items():
+            if best_by_label:
+                obj_rows = [{"label": l, "conf": round(c, 3)} for l, c in best_by_label.items()]
                 session.run(
                     """
+                    UNWIND $rows AS row
                     MATCH (e:Evidence {id: $ev_id})
-                    MERGE (o:DetectedObject {case_id: $case_id, label: $label})
-                    SET o.confidence = $conf
+                    MERGE (o:DetectedObject {label: row.label})
+                    ON CREATE SET o.confidence = row.conf
+                    ON MATCH SET o.confidence = CASE WHEN row.conf > o.confidence THEN row.conf ELSE o.confidence END
                     MERGE (e)-[:DEPICTS]->(o)
                     """,
+                    rows=obj_rows,
                     ev_id=evidence_id,
-                    case_id=case_id,
-                    label=label,
-                    conf=round(conf, 3),
                 )
-                entity_count += 1
+                entity_count += len(obj_rows)
 
             # GPS location from EXIF metadata
             metadata = artifact.get("metadata", {}) or {}
@@ -284,7 +327,7 @@ def _write_graph_entities(
                 )
                 entity_count += 1
 
-            # Salient OCR text snippets (>= 4 chars, limit top 10 unique)
+            # Salient OCR text snippets — batch with UNWIND
             text_content = artifact.get("text_content", "") or ""
             snippets = [
                 s.strip() for s in text_content.replace("\n", " ").split()
@@ -301,21 +344,26 @@ def _write_graph_entities(
                 if len(unique_snips) >= 10:
                     break
 
-            for snip in unique_snips:
-                snip_id = hashlib.md5(f"{case_id}:{snip.lower()}".encode()).hexdigest()
+            if unique_snips:
+                snip_rows = [
+                    {
+                        "snip_id": hashlib.md5(s.lower().encode()).hexdigest(),
+                        "text": s,
+                    }
+                    for s in unique_snips
+                ]
                 session.run(
                     """
+                    UNWIND $rows AS row
                     MATCH (e:Evidence {id: $ev_id})
-                    MERGE (t:TextSnippet {id: $snip_id})
-                    SET t.text = $text, t.case_id = $case_id
+                    MERGE (t:TextSnippet {id: row.snip_id})
+                    SET t.text = row.text
                     MERGE (e)-[:MENTIONS]->(t)
                     """,
+                    rows=snip_rows,
                     ev_id=evidence_id,
-                    snip_id=snip_id,
-                    text=snip,
-                    case_id=case_id,
                 )
-                entity_count += 1
+                entity_count += len(snip_rows)
 
     except Exception as exc:
         logger.error("Neo4j write failed: %s", exc)
@@ -414,7 +462,7 @@ def route_evidence(self, evidence_id: str) -> dict:
         except Exception:
             pass
 
-        # 2. Embed and index text content into Qdrant
+        # 2 + 3. Index into Qdrant and Neo4j in parallel
         ocr_snippets: List[str] = []
         try:
             raw_text = artifact.get("text_content", "") or ""
@@ -427,36 +475,19 @@ def route_evidence(self, evidence_id: str) -> dict:
             pass
 
         qdrant_points = 0
-        try:
-            qdrant_points = _index_to_qdrant(
+        neo4j_entities = 0
+
+        def _run_qdrant():
+            return _index_to_qdrant(
                 evidence_id=evidence_id,
                 case_id=case_id,
                 file_name=file_name,
                 text_content=artifact.get("text_content", "") or "",
                 ocr_snippets=ocr_snippets,
             )
-            emit_sync(
-                case_id,
-                f"Qdrant upsert complete — {qdrant_points} vectors indexed",
-                level="success" if qdrant_points else "info",
-                source="qdrant",
-                evidence_id=evidence_id,
-                extra={"vectors": qdrant_points},
-            )
-        except Exception as exc:
-            logger.error("Qdrant indexing failed for %s: %s", evidence_id, exc)
-            emit_sync(
-                case_id,
-                f"Qdrant indexing failed: {exc}",
-                level="error",
-                source="qdrant",
-                evidence_id=evidence_id,
-            )
 
-        # 3. Write entities to Neo4j graph
-        neo4j_entities = 0
-        try:
-            neo4j_entities = _write_graph_entities(
+        def _run_neo4j():
+            return _write_graph_entities(
                 evidence_id=evidence_id,
                 case_id=case_id,
                 file_name=file_name,
@@ -464,23 +495,50 @@ def route_evidence(self, evidence_id: str) -> dict:
                 file_type=file_type,
                 artifact=artifact,
             )
-            emit_sync(
-                case_id,
-                f"Neo4j graph updated — {neo4j_entities} entities materialized",
-                level="success" if neo4j_entities else "info",
-                source="neo4j",
-                evidence_id=evidence_id,
-                extra={"entities": neo4j_entities},
-            )
-        except Exception as exc:
-            logger.error("Neo4j entity write failed for %s: %s", evidence_id, exc)
-            emit_sync(
-                case_id,
-                f"Neo4j write failed: {exc}",
-                level="error",
-                source="neo4j",
-                evidence_id=evidence_id,
-            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_qdrant = pool.submit(_run_qdrant)
+            fut_neo4j = pool.submit(_run_neo4j)
+
+            try:
+                qdrant_points = fut_qdrant.result()
+                emit_sync(
+                    case_id,
+                    f"Qdrant upsert complete — {qdrant_points} vectors indexed",
+                    level="success" if qdrant_points else "info",
+                    source="qdrant",
+                    evidence_id=evidence_id,
+                    extra={"vectors": qdrant_points},
+                )
+            except Exception as exc:
+                logger.error("Qdrant indexing failed for %s: %s", evidence_id, exc)
+                emit_sync(
+                    case_id,
+                    f"Qdrant indexing failed: {exc}",
+                    level="error",
+                    source="qdrant",
+                    evidence_id=evidence_id,
+                )
+
+            try:
+                neo4j_entities = fut_neo4j.result()
+                emit_sync(
+                    case_id,
+                    f"Neo4j graph updated — {neo4j_entities} entities materialized",
+                    level="success" if neo4j_entities else "info",
+                    source="neo4j",
+                    evidence_id=evidence_id,
+                    extra={"entities": neo4j_entities},
+                )
+            except Exception as exc:
+                logger.error("Neo4j entity write failed for %s: %s", evidence_id, exc)
+                emit_sync(
+                    case_id,
+                    f"Neo4j write failed: {exc}",
+                    level="error",
+                    source="neo4j",
+                    evidence_id=evidence_id,
+                )
 
         # 4. Enrich artifact with downstream counts, then persist
         artifact["pipeline"] = {

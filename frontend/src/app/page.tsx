@@ -509,6 +509,7 @@ export default function DashboardPage() {
             </button>
 
             <button
+              suppressHydrationWarning
               onClick={() =>
                 selectedCaseId &&
                 handleGenerateReport(
@@ -516,7 +517,7 @@ export default function DashboardPage() {
                   cases.find((c) => c.id === selectedCaseId)?.title || ""
                 )
               }
-              disabled={isGeneratingReport || !selectedCaseId}
+              disabled={!!(isGeneratingReport || !selectedCaseId)}
               className="px-4 py-2.5 rounded-full bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 flex items-center gap-2 transition-all"
             >
               <Sparkles className="w-3.5 h-3.5" />
@@ -902,6 +903,7 @@ export default function DashboardPage() {
 
                 <div className="flex items-center gap-2">
                   <button
+                    suppressHydrationWarning
                     onClick={() =>
                       selectedCaseId &&
                       handleGenerateReport(
@@ -909,7 +911,7 @@ export default function DashboardPage() {
                         cases.find((c) => c.id === selectedCaseId)?.title || ""
                       )
                     }
-                    disabled={isGeneratingReport || !selectedCaseId}
+                    disabled={!!(isGeneratingReport || !selectedCaseId)}
                     className="px-4 py-2.5 rounded-full bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white text-xs font-semibold shadow-md flex items-center gap-1.5 transition-all"
                   >
                     <Sparkles className="w-3.5 h-3.5" />

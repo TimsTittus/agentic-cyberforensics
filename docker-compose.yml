@@ -109,7 +109,7 @@ services:
     restart: unless-stopped
     env_file:
       - .env
-    command: ["celery", "-A", "app.core.celery_app", "worker", "--loglevel=info", "-Q", "evidence"]
+    command: ["celery", "-A", "app.core.celery_app", "worker", "--loglevel=info", "-Q", "evidence", "--concurrency=2", "--pool=prefork"]
     volumes:
       - ./backend/app:/app/app
       - evidence_storage:/app/storage

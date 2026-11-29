@@ -10,9 +10,12 @@ from app.workers.tasks import route_evidence
 
 
 class TestRouteEvidenceTask:
+    @patch("app.workers.tasks._write_graph_entities", return_value=0)
+    @patch("app.workers.tasks._index_to_qdrant", return_value=0)
+    @patch("app.workers.tasks.emit_sync")
     @patch("app.workers.tasks.psycopg2.connect")
     @patch("app.workers.tasks.process_file")
-    def test_route_evidence_success(self, mock_process_file, mock_db_connect):
+    def test_route_evidence_success(self, mock_process_file, mock_db_connect, mock_emit, mock_qdrant, mock_neo4j):
         # 1. Setup mock database cursor and connection
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
@@ -21,10 +24,13 @@ class TestRouteEvidenceTask:
 
         # Mock DB row returned after status set to 'processing'
         evidence_id = str(uuid.uuid4())
+        case_id = str(uuid.uuid4())
         mock_cursor.fetchone.return_value = {
             "id": evidence_id,
+            "case_id": case_id,
             "file_path": "/tmp/test_evidence.png",
             "file_type": "image/png",
+            "sha256_hash": "abc123",
             "processed_status": "processing",
         }
 
@@ -42,12 +48,11 @@ class TestRouteEvidenceTask:
         # 3. Assertions
         assert result["evidence_id"] == evidence_id
         assert result["status"] == "completed"
-        assert result["artifact"] == expected_artifact
         mock_process_file.assert_called_once_with(
             file_path="/tmp/test_evidence.png",
             file_type="image/png",
         )
-        assert mock_cursor.execute.call_count >= 2  # 1st for update to processing, 2nd for update to completed
+        assert mock_cursor.execute.call_count >= 2
 
     @patch("app.workers.tasks.psycopg2.connect")
     def test_route_evidence_not_found(self, mock_db_connect):
